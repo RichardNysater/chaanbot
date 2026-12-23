@@ -34,7 +34,7 @@ chaanbot.cfg
 /htmlcov
 /pip-wheel-metadata/
 
-# Local AI/Codex authentication and database sidecars
+# Local AI authentication and database sidecars
 .ai-auth/
 .codex/
 auth.json

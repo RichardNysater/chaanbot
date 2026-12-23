@@ -64,12 +64,15 @@ listen_rooms = #example:example.com, #test:example.com, !uYiOKapkBcMKMbUlxu:exam
 #prefix_message =
 
 [ai]
-# Optional, private-use Codex subscription bridge. Requires Python 3.11+ and Linux.
-# Read docs/ai.md and install/verify the isolated bridge before enabling.
+# Optional. Uses your own logged-in Claude Code through a local service. Read docs/ai.md before enabling.
 enabled = false
+#bridge_socket = /run/chaanbot-ai/bridge.sock
+# Your own Matrix accounts. Admins are always included; nobody else can use AI commands.
+#allowed_users = @me:example.org, @my-other-account:example.org
+# Allow every account on these Matrix servers. Only for servers where all accounts are yours.
+#allowed_servers = example.org
 # AI admins are exact Matrix user IDs; empty means nobody can reset limits.
 # admins = @admin:example.org
-# bridge_socket = /run/chaanbot-ai/bridge.sock
 # cooldown_seconds = 30
 # daily_requests = 20
 # daily_tokens = 100000

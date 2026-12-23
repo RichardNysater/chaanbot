@@ -14,9 +14,10 @@ Would result in:
 "Bot: Stockholm."
 
 Room context is disabled unless the room ID is explicitly configured in context_rooms.
-Opted-in rooms share up to 20 preceding messages, including bot replies, with OpenAI.
+Opted-in rooms share up to 20 preceding messages, including bot replies, with Anthropic.
 Each message carries its sender's Matrix ID. Replies are visible in the room.
-The optional module uses a restricted local Codex bridge and is disabled by default.
+The optional module uses the bot owner's Claude plan, only answers the owner's
+accounts, and is disabled by default.
 """
 
 import asyncio
@@ -26,12 +27,11 @@ import re
 import sys
 from typing import List
 
-import aiohttp
 from nio import MatrixRoom, RoomMessage
 
 from chaanbot import command_utility
 from chaanbot.ai_storage import AiStorage
-from chaanbot.codex_bridge import BridgeConnection, PlanError, PROFILES, SOCKET
+from chaanbot.claude_client import AiRequestError, Answer, ClaudeClient
 from chaanbot.database import Database
 from chaanbot.matrix import Matrix, RoomHistoryError
 
@@ -91,13 +91,15 @@ class Ai:
             self.enabled = False
             logger.error("The optional AI module requires Python 3.11 or later")
             return
-        configured_admins = config.get("ai", "admins", fallback="", raw=True)
-        self.admins = frozenset(user.strip() for user in configured_admins.split(",") if user.strip())
-        if any(not re.fullmatch(r"@[^:\s]+:[^\s]+", user) or "*" in user or "?" in user
-               for user in self.admins):
-            raise ValueError("[ai] admins must contain exact full Matrix user IDs")
+        self.admins = self._users_setting(config, "admins")
+        # A personal Claude plan may only be used by its owner, so nobody is allowed by default.
+        self.allowed_users = self.admins | self._users_setting(config, "allowed_users")
+        servers = config.get("ai", "allowed_servers", fallback="", raw=True)
+        self.allowed_servers = frozenset(server.strip() for server in servers.split(",") if server.strip())
+        if any(not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", server) for server in self.allowed_servers):
+            raise ValueError("[ai] allowed_servers must contain exact Matrix server names")
         self.database = database
-        self.bridge = BridgeConnection(config.get("ai", "bridge_socket", fallback=str(SOCKET), raw=True))
+        self.claude = ClaudeClient(config.get("ai", "bridge_socket", fallback="/run/chaanbot-ai/bridge.sock", raw=True))
         cooldown = self._setting(config, "cooldown_seconds", 30)
         daily_requests = self._setting(config, "daily_requests", 20)
         daily_tokens = self._setting(config, "daily_tokens", 100000)
@@ -117,7 +119,7 @@ class Ai:
         self.max_answer_bytes = self._setting(config, "max_answer_bytes", 6000)
         if (self.max_query_bytes > 4000 or self.context_bytes > 12000
                 or self.context_messages > 20 or self.max_answer_bytes > 12000):
-            raise ValueError("AI query/context/reply settings exceed bridge bounds")
+            raise ValueError("AI query/context/reply settings exceed their maximums")
         self._jobs = set()
         self._users = set()
         self._serial = asyncio.Lock()
@@ -125,6 +127,14 @@ class Ai:
         self.storage = AiStorage(
             database, cooldown=cooldown, daily_requests=daily_requests, daily_tokens=daily_tokens,
             global_daily_requests=global_daily_requests, global_daily_tokens=global_daily_tokens)
+
+    @staticmethod
+    def _users_setting(config, key: str) -> frozenset:
+        configured = config.get("ai", key, fallback="", raw=True)
+        users = frozenset(user.strip() for user in configured.split(",") if user.strip())
+        if any(not re.fullmatch(r"@[^:\s]+:[^\s]+", user) or "*" in user or "?" in user for user in users):
+            raise ValueError("[ai] {} must contain exact full Matrix user IDs".format(key))
+        return users
 
     @staticmethod
     def _setting(config, key: str, default: int) -> int:
@@ -137,17 +147,24 @@ class Ai:
         return bool(self.enabled and message and message.strip()
                     and command_utility.matches(self.operations, message))
 
+    def _is_allowed(self, sender: str) -> bool:
+        # The server name is everything after the first colon and may contain a port.
+        return sender in self.allowed_users or sender.partition(":")[2] in self.allowed_servers
+
     async def run(self, room: MatrixRoom, event: RoomMessage, message: str) -> bool:
         if not self.should_run(message):
             return False
+        if not self._is_allowed(event.sender):
+            await self._send(room, "AI commands are only available to this bot's owner.")
+            return True
         profile = "fast" if command_utility.get_command(message).lower() == "!aifast" else "standard"
         query = command_utility.get_argument(message).strip()
         if not query or query.lower() == "help":
             if room.room_id in self.context_rooms:
                 notice = ("Your question and up to {} preceding messages from everyone in this room, "
-                          "including the bot, are sent to OpenAI. ").format(self.context_messages)
+                          "including the bot, are sent to Anthropic (Claude). ").format(self.context_messages)
             else:
-                notice = "Your question is sent to OpenAI. Room-message context is disabled here. "
+                notice = "Your question is sent to Anthropic (Claude). Room-message context is disabled here. "
             admin_help = " Admins: !ai reset <name or @user:server>." if event.sender in self.admins else ""
             await self._send(room, "Use !ai <query>, !aifast <query>, or !ai usage. " + notice
                              + "Replies are visible in this room." + admin_help)
@@ -162,8 +179,8 @@ class Ai:
         if query.lower() == "usage":
             await self._send(room, self._usage(event.sender))
             return True
-        if not self.bridge.available():
-            await self._send(room, "AI is unavailable: the local Codex bridge is not running.")
+        if not self.claude.available():
+            await self._send(room, "AI is unavailable: the local Claude service is not running.")
             return True
         if len(query.encode("utf-8")) > self.max_query_bytes:
             await self._send(room, "AI query is too long (maximum {} UTF-8 bytes).".format(
@@ -237,12 +254,9 @@ class Ai:
             # From this point a failed connection may leave inference usage unknown.
             tokens, chargeable = self.request_token_reserve, True
             response = await self._request(payload)
-            usage = response.get("usage") or {}
-            actual = usage.get("total_tokens")
-            if isinstance(actual, int) and not isinstance(actual, bool) and actual >= 0:
-                tokens = actual
-            answer = self._answer(response)
-            if response.get("status") != "completed" or not answer:
+            tokens = response.tokens
+            answer = response.text
+            if not answer:
                 await self._send(room, "AI returned no completed answer. Try rephrasing your question.")
             else:
                 answer = bound_answer(answer, self.max_answer_bytes)
@@ -254,16 +268,13 @@ class Ai:
         except RoomHistoryError:
             await self._safe_send(room, "Recent room messages could not be retrieved. "
                                   "No AI request was sent. Please try again later.")
-        except PlanError as error:
+        except AiRequestError as error:
             if not error.inference_started:
                 tokens, chargeable = 0, False
             await self._safe_send(room, str(error))
-        except aiohttp.ClientConnectorError:
-            tokens, chargeable = 0, False
-            await self._safe_send(room, "The local AI bridge is unavailable. No usage was charged.")
         except asyncio.CancelledError:
             raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+        except (asyncio.TimeoutError, ValueError) as error:
             logger.warning("AI request failed (%s)", type(error).__name__)
             await self._safe_send(room, "AI request failed. Please try again later.")
         except Exception as error:
@@ -311,15 +322,14 @@ class Ai:
             reply = "This reset command has already been handled."
         else:
             reply = ("Reset daily AI request/token limits and cooldown for {} across all rooms. "
-                     "The bot's global limits and subscription allowance still apply.").format(user_id)
+                     "The bot's global limits still apply.").format(user_id)
         await self._safe_send(room, reply)
 
     def _usage(self, user_id: str) -> str:
         count, tokens = self.storage.usage(user_id)
         return ("Your AI usage today (all rooms): {}/{} requests, {}/{} tokens "
                 "(includes pending/failed reservations). Resets at 00:00 UTC. "
-                "These are bot limits; subscription allowance is shared with Codex. "
-                "Manage plan allowance in ChatGPT Settings > Usage.").format(
+                "These are bot limits; the Claude plan's own limits are shared with Claude and Claude Code.").format(
                     count, self.storage.daily_requests, tokens, self.storage.daily_tokens)
 
     def _payload(self, context: List[dict], query: str, sender: str, profile: str = "standard") -> dict:
@@ -359,59 +369,7 @@ class Ai:
         items = make_input(selected)
         if len(json.dumps(items, ensure_ascii=False).encode("utf-8")) > 20000:
             raise ValueError("AI request exceeds the encoded input limit")
-        return {
-            "model": PROFILES[profile],
-            "profile": profile,
-            "reasoning": {"effort": "medium"},
-            "instructions": INSTRUCTIONS,
-            "input": items,
-            "tools": [{"type": "web_search", "search_context_size": "low"}],
-            "store": False,
-            "stream": True,
-        }
+        return {"profile": profile, "instructions": INSTRUCTIONS, "input": items}
 
-    async def _request(self, payload: dict) -> dict:
-        # Only the fixed local bridge is contacted. The bot never reads auth tokens.
-        request = {"instructions": payload["instructions"], "input": payload["input"]}
-        if payload.get("profile", "standard") != "standard":
-            request["profile"] = payload["profile"]
-        connector = aiohttp.UnixConnector(path=str(self.bridge.path))
-        timeout = aiohttp.ClientTimeout(total=140)
-        async with aiohttp.ClientSession(
-                connector=connector, timeout=timeout,
-                json_serialize=lambda value: json.dumps(value, ensure_ascii=False)) as session:
-            async with session.post(
-                "http://localhost/ask", json=request,
-                allow_redirects=False,
-            ) as response:
-                if response.status != 200:
-                    result = await response.json()
-                    started = result.get("inference_started") is not False
-                    if response.status == 429:
-                        message = "Codex is busy. Try again shortly."
-                    else:
-                        message = "Codex could not finish the request. Check subscription usage and login."
-                    raise PlanError(message, inference_started=started)
-                return await response.json()
-
-    @staticmethod
-    def _answer(response: dict) -> str:
-        texts = []
-        sources = []
-        for item in response.get("output", []):
-            if item.get("type") != "message" or item.get("role") != "assistant":
-                continue
-            for content in item.get("content", []):
-                if content.get("type") == "refusal":
-                    texts.append(content.get("refusal", ""))
-                elif content.get("type") == "output_text":
-                    texts.append(content.get("text", ""))
-                    for annotation in content.get("annotations", []):
-                        url = annotation.get("url", "")
-                        if (annotation.get("type") == "url_citation"
-                                and url.startswith(("https://", "http://")) and url not in sources):
-                            sources.append(url)
-        answer = "\n".join(texts).strip()
-        if answer and sources:
-            answer += "\n\nSources:\n" + "\n".join(sources)
-        return answer
+    async def _request(self, payload: dict) -> Answer:
+        return await self.claude.ask(payload["instructions"], payload["input"], payload["profile"])
