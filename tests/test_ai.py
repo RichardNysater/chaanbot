@@ -458,13 +458,15 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_the_owners_accounts_can_use_ai(self):
         def bot_for(**settings):
-            self.config.read_dict({"ai": dict({"admins": "", "allowed_users": ""}, **settings)})
+            self.config.read_dict({"ai": dict({"admins": "", "allowed_users": "", "allowed_servers": ""}, **settings)})
             bot = Ai(self.config, self.matrix, self.database, None)
             bot._request = AsyncMock(return_value=completed())
             self.bots.append(bot)
             return bot
         alice = self.event.sender
         for settings, allowed in (({}, False), ({"admins": alice}, True), ({"allowed_users": alice}, True),
+                                  ({"allowed_servers": "other.org, example.org"}, True),
+                                  ({"allowed_servers": "ample.org, example.org.evil, example.org:8448"}, False),
                                   ({"admins": "@admin:example.org", "allowed_users": "@Alice:example.org"}, False)):
             with self.subTest(settings=settings):
                 bot = bot_for(**settings)
@@ -480,6 +482,9 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         self.matrix.recent_messages.assert_not_called()
         with self.assertRaises(ValueError):
             bot_for(allowed_users="*")
+        for value in ("*", "*.example.org", "@alice:example.org", "example.org/path"):
+            with self.assertRaises(ValueError):
+                bot_for(allowed_servers=value)
 
     async def test_request_passes_the_payload_to_claude(self):
         bot = self.make_bot()

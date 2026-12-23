@@ -94,6 +94,10 @@ class Ai:
         self.admins = self._users_setting(config, "admins")
         # A personal Claude plan may only be used by its owner, so nobody is allowed by default.
         self.allowed_users = self.admins | self._users_setting(config, "allowed_users")
+        servers = config.get("ai", "allowed_servers", fallback="", raw=True)
+        self.allowed_servers = frozenset(server.strip() for server in servers.split(",") if server.strip())
+        if any(not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", server) for server in self.allowed_servers):
+            raise ValueError("[ai] allowed_servers must contain exact Matrix server names")
         self.database = database
         self.claude = ClaudeClient(config.get("ai", "claude_path", fallback="claude", raw=True).strip(),
                                    config.get("ai", "claude_token", fallback="", raw=True).strip())
@@ -144,10 +148,14 @@ class Ai:
         return bool(self.enabled and message and message.strip()
                     and command_utility.matches(self.operations, message))
 
+    def _is_allowed(self, sender: str) -> bool:
+        # The server name is everything after the first colon and may contain a port.
+        return sender in self.allowed_users or sender.partition(":")[2] in self.allowed_servers
+
     async def run(self, room: MatrixRoom, event: RoomMessage, message: str) -> bool:
         if not self.should_run(message):
             return False
-        if event.sender not in self.allowed_users:
+        if not self._is_allowed(event.sender):
             await self._send(room, "AI commands are only available to this bot's owner.")
             return True
         profile = "fast" if command_utility.get_command(message).lower() == "!aifast" else "standard"

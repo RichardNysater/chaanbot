@@ -6,7 +6,8 @@ runs Claude Code (`claude -p`) with a token for your own Claude plan, so questio
 towards the plan's normal usage limits. This module is disabled by default.
 
 This is for personal use. Only the Matrix accounts in `[ai] admins` and
-`[ai] allowed_users` can use AI commands, and these should all be your own accounts.
+`[ai] allowed_users`, and all accounts on the Matrix servers in `[ai] allowed_servers`,
+can use AI commands. These should all be your own accounts.
 Anthropic does not permit routing other people's requests through a personal plan;
 see [its rules](https://code.claude.com/docs/en/legal-and-compliance). A bot that
 answers other people needs the Claude API with an API key, which this module does not support.
@@ -125,7 +126,8 @@ Needs Linux or macOS, Claude Code 2.1.357 or later, and a paid Claude plan.
    claude_path = /opt/claude-code/claude
    ```
 
-   Add any other accounts of yours to `allowed_users`.
+   Add any other accounts of yours to `allowed_users`. If every account on your Matrix
+   server is yours and strangers can't register there, use `allowed_servers = example.org`.
 4. If `[modules] enabled` is an explicit allowlist, add `ai`. Restart the bot.
 
 The installed program does not update itself. Replace it now and then, since old
@@ -152,8 +154,8 @@ sudo systemctl disable --now chaanbot-ai
 ```
 
 `/opt/chaanbot-ai` and `/etc/systemd/system/chaanbot-ai.service` can then be removed.
-Usage records, limits, admins and context rooms carry over. Accounts that are not in
-`admins` or `allowed_users` can no longer use AI commands.
+Usage records, limits, admins and context rooms carry over. Accounts that are not
+covered by `admins`, `allowed_users` or `allowed_servers` can no longer use AI commands.
 
 ## Usage and delivery limits
 
