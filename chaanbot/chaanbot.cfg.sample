@@ -64,11 +64,14 @@ listen_rooms = #example:example.com, #test:example.com, !uYiOKapkBcMKMbUlxu:exam
 #prefix_message =
 
 [ai]
-# Optional. Uses the Claude API, which is billed per use. Read docs/ai.md before enabling.
+# Optional. Uses your own Claude plan through Claude Code. Read docs/ai.md before enabling.
 enabled = false
-# Create a key at https://platform.claude.com/keys/api-keys. The ANTHROPIC_API_KEY
-# environment variable is used if this is empty.
-#api_key =
+# Create a token with: claude setup-token
+#claude_token =
+# Full path of the claude program, if it is not on the bot's PATH.
+#claude_path = /opt/claude-code/claude
+# Your own Matrix accounts. Admins are always included; nobody else can use AI commands.
+#allowed_users = @me:example.org, @my-other-account:example.org
 # AI admins are exact Matrix user IDs; empty means nobody can reset limits.
 # admins = @admin:example.org
 # cooldown_seconds = 30

@@ -1,15 +1,15 @@
 # Optional AI command
 
 `!ai <query>` uses Claude Opus 5.6 (`claude-opus-5-6`); `!aifast <query>` uses the
-faster, much cheaper Claude Haiku 5.5 (`claude-haiku-5-5`). Both use medium effort
-through the Claude API with your own API key. This module is disabled by default.
+faster, lighter Claude Haiku 5.5 (`claude-haiku-5-5`). Both use medium effort. The bot
+runs Claude Code (`claude -p`) with a token for your own Claude plan, so questions count
+towards the plan's normal usage limits. This module is disabled by default.
 
-Every account that can send commands to the bot spends money on your API key.
-Keep ordinary room/invitation restrictions in place, and set a spend limit in the
-[Claude Console](https://platform.claude.com). An API key is required: Anthropic does
-not permit routing other people's requests through a Claude Free, Pro, Max or Ultra
-login. Max and Ultra plans include monthly API credits that can be claimed for the
-Console organization that owns the key.
+This is for personal use. Only the Matrix accounts in `[ai] admins` and
+`[ai] allowed_users` can use AI commands, and these should all be your own accounts.
+Anthropic does not permit routing other people's requests through a personal plan;
+see [its rules](https://code.claude.com/docs/en/legal-and-compliance). A bot that
+answers other people needs the Claude API with an API key, which this module does not support.
 
 ## Commands and data
 
@@ -22,10 +22,7 @@ Console organization that owns the key.
 Both commands share cooldowns, daily request/token budgets, event deduplication,
 and pending-request limits. Switching commands does not provide extra allowance.
 
-Anthropic's safety classifiers can decline a request. For `!ai`, the API then retries
-it on the Claude model Anthropic recommends (`fallbacks: "default"`). Haiku has no such
-fallback, so `!aifast` reports the refusal. Neither command falls back to the other.
-Claude Opus 5.6 requires 30-day data retention at Anthropic.
+Claude can decline a request, which the bot reports. Neither command falls back to the other.
 
 Room-message context is disabled by default. Only rooms explicitly listed in
 `[ai] context_rooms` send preceding messages. In all other rooms the bot skips
@@ -84,7 +81,7 @@ across all rooms and both models. It does not change other users or the bot's
 global budget. Active/queued requests must finish before their user's limits can be
 reset. Reset commands perform
 no model inference or context retrieval and are available even when the admin
-has exhausted their own limits or no API key is configured.
+has exhausted their own limits or no Claude token is configured.
 
 Requests retain their event IDs, usage, and delivery information. Personal
 waivers are stored separately from actual/global charges. Successful resets
@@ -112,22 +109,38 @@ No room IDs or private deployment configuration belong in the repository.
 
 ## Setup
 
-1. Create an API key in the [Claude Console](https://platform.claude.com/keys/api-keys),
-   preferably in its own workspace with a spend limit.
-2. Add it to the bot's private configuration, readable only by the bot's user:
+Needs Linux or macOS, Claude Code 2.1.357 or later, and a paid Claude plan.
+
+1. Install Claude Code where the bot's user can run it, for example a root-owned copy
+   of the `claude` program at `/opt/claude-code/claude`.
+2. In your own terminal, run `claude setup-token` and approve it in the browser. The
+   token lasts one year. It is separate from your normal login.
+3. Add it to the bot's private configuration, readable only by the bot's user:
 
    ```ini
    [ai]
    enabled = true
-   api_key = YOUR_KEY
+   admins = @me:example.org
+   claude_token = YOUR_TOKEN
+   claude_path = /opt/claude-code/claude
    ```
 
-   The `ANTHROPIC_API_KEY` environment variable is used if `api_key` is empty.
-3. If `[modules] enabled` is an explicit allowlist, add `ai`. Restart the bot.
+   Add any other accounts of yours to `allowed_users`.
+4. If `[modules] enabled` is an explicit allowlist, add `ai`. Restart the bot.
 
-Claude's only tool is web search, which runs on Anthropic's servers. The model has no
-access to the bot's host, files or shell, and its replies are text, never commands.
-Treat model output and web results as untrusted.
+The installed program does not update itself. Replace it now and then, since old
+versions can stop working. When the token expires, the bot says so in the chat.
+
+## Security boundaries
+
+Each question starts a new Claude process with web search as its only tool. It has no
+shell or file tools and loads no settings, hooks, plugins, MCP servers or earlier
+sessions. It runs in a new empty folder, which is deleted afterwards, and gets a clean
+environment, so an `ANTHROPIC_API_KEY` on the host is never used or billed. Every `@`
+in chat text is escaped, because Claude Code attaches files that are mentioned as `@path`.
+
+The process runs as the bot's user. Replies are text, never commands. Treat model output
+and web results as untrusted.
 
 ## Upgrading from the Codex bridge
 
@@ -139,7 +152,8 @@ sudo systemctl disable --now chaanbot-ai
 ```
 
 `/opt/chaanbot-ai` and `/etc/systemd/system/chaanbot-ai.service` can then be removed.
-Usage records, limits, admins and context rooms carry over.
+Usage records, limits, admins and context rooms carry over. Accounts that are not in
+`admins` or `allowed_users` can no longer use AI commands.
 
 ## Usage and delivery limits
 
@@ -175,7 +189,7 @@ turns or a local expiry timer.
 
 AI uses tracked background jobs: at most three admitted jobs, one executing and
 two queued, with one pending request per Matrix user. Ordinary bot commands and
-other rooms remain responsive. Shutdown cancels/awaits jobs. The systemd drop-in
+other rooms remain responsive. Shutdown cancels/awaits jobs and stops their processes. The systemd drop-in
 in `examples/systemd` clears the legacy forced-kill command and
 uses SIGINT so cleanup can run.
 
@@ -186,14 +200,13 @@ IDs remain for deduplication. Unknown usage after interruption retains the reser
 Queued jobs cancelled before execution are refunded. Old/in-flight guards expire
 180 seconds after a process crash.
 
-Rejected API requests (bad key, rate limit, overload) are refunded. A lost connection
-or timeout keeps the reservation, since the usage is unknown.
+Failures before any usage (bad token, plan limit, startup errors) are refunded. A timeout
+after 120 seconds keeps the reservation, since the usage is unknown.
 
-Token budgets count input and output tokens of both models equally and are estimates,
-not hard spending caps: search results can push a request past its reservation. Each
-request is limited to 3 web searches, 8000 output tokens and 120 seconds. Web searches
-are billed separately from tokens and are not part of the token budgets. Generated
-answers that fail Matrix delivery still cost money. See the Console for actual spend.
+Token budgets count the answering model's input and output, for both commands equally.
+They are estimates: Claude Code also uses a small model to run web searches, which is not
+counted, and a question can exceed its reservation. The plan's own limits are shared with
+your other Claude use; see Settings > Usage on claude.ai.
 
 ## Checks
 
@@ -202,10 +215,9 @@ python -m unittest discover -v
 sudo journalctl -u chaanbot -n 30 --no-pager
 ```
 
-The tests use temporary databases and mocked HTTP, not real credentials or model
-requests. Failed API requests are logged with their status and request ID.
-Never commit credentials, logs or databases.
+The tests use temporary databases and a stand-in `claude` program, not real credentials
+or model requests. Never commit credentials, logs or databases.
 
-References: [models and pricing](https://platform.claude.com/docs/en/about-claude/pricing),
-[web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool),
-[refusals and fallbacks](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback).
+References: [`claude -p`](https://code.claude.com/docs/en/headless),
+[authentication and tokens](https://code.claude.com/docs/en/authentication),
+[using it with a Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).

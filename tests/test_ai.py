@@ -3,16 +3,16 @@ import asyncio
 from contextlib import closing
 import configparser
 import json
+import os
+from pathlib import Path
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import anthropic
-import httpx2
-
-from chaanbot.claude_client import AiRequestError, Answer, ClaudeClient, MAX_CONTINUATIONS
+from chaanbot.claude_client import AiRequestError, Answer, ClaudeClient
 from chaanbot.database import Database
 from chaanbot.module_loader import ModuleLoader
 from chaanbot.modules.ai import Ai, bound_answer, split_reply
@@ -21,7 +21,7 @@ from nio import RoomSendResponse, RoomSendError
 
 
 def completed(text="An answer", tokens=100):
-    return Answer(text, ("https://example.org/source",), tokens)
+    return Answer(text, tokens)
 
 
 class AiTests(unittest.IsolatedAsyncioTestCase):
@@ -30,7 +30,7 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.database = Database(self.temp.name + "/test.db")
         self.config = configparser.ConfigParser()
-        self.config.read_dict({"ai": {"enabled": "true", "api_key": "sk-test",
+        self.config.read_dict({"ai": {"enabled": "true", "claude_token": "test-token", "claude_path": "/bin/true",
                                       "context_rooms": "!room:example.org"}})
         self.matrix = SimpleNamespace(send_text_to_room=AsyncMock(), recent_messages=AsyncMock(return_value=[]),
                                       resolve_user_id=Matrix.resolve_user_id)
@@ -42,6 +42,8 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
 
     def make_bot(self):
         bot = Ai(self.config, self.matrix, self.database, None)
+        bot.allowed_users = MagicMock()
+        bot.allowed_users.__contains__.return_value = True
         self.bots.append(bot)
         return bot
 
@@ -78,7 +80,7 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         payload = self.bot._request.call_args.args[0]
         self.assertEqual(set(payload), {"profile", "instructions", "input"})
         self.assertEqual(payload["profile"], "standard")
-        self.assertIn("https://example.org/source", self.matrix.send_text_to_room.call_args.args[0])
+        self.assertEqual(self.matrix.send_text_to_room.call_args.args[0], "An answer")
 
     async def test_command_matching_preserves_whitespace_case_and_multiline_queries(self):
         for message in (None, "", "   ", "!alive", "!aix Hello", "!ai-reset"):
@@ -394,7 +396,7 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending, 0)
 
     async def test_incomplete_response_records_usage(self):
-        self.bot._request.return_value = Answer("", (), 8192)
+        self.bot._request.return_value = Answer("", 8192)
         await self.bot.run(self.room, self.event, "!ai Question")
         await self.drain(self.bot)
         self.assertIn("no completed answer", self.matrix.send_text_to_room.call_args.args[0])
@@ -442,21 +444,42 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         loader = ModuleLoader(self.config, self.database, None)
         self.assertIsInstance(loader._load_module(self.config, self.matrix, "ai"), Ai)
 
-    async def test_missing_api_key_reports_unavailable_without_charging(self):
-        self.config.remove_option("ai", "api_key")
-        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": ""}):
+    async def test_missing_token_or_program_reports_unavailable_without_charging(self):
+        for key, value, expected in (("claude_token", "", "no Claude token"),
+                                     ("claude_path", "/missing/claude", "program was not found")):
+            self.config.set("ai", key, value)
             bot = self.make_bot()
-        bot._request = AsyncMock()
-        await bot.run(self.room, self.event, "!ai Test")
-        bot._request.assert_not_called()
-        self.assertIn("no Claude API key", self.matrix.send_text_to_room.call_args.args[0])
-        self.assertEqual(bot.storage.usage(self.event.sender), (0, 0))
+            bot._request = AsyncMock()
+            await bot.run(self.room, self.event, "!ai Test")
+            bot._request.assert_not_called()
+            self.assertIn(expected, self.matrix.send_text_to_room.call_args.args[0])
+            self.assertEqual(bot.storage.usage(self.event.sender), (0, 0))
+            self.config.read_dict({"ai": {"claude_token": "test-token", "claude_path": "/bin/true"}})
 
-    async def test_api_key_comes_from_config_or_environment(self):
-        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-env"}):
-            self.assertEqual(self.make_bot().claude._client.api_key, "sk-test")
-            self.config.set("ai", "api_key", "")
-            self.assertEqual(self.make_bot().claude._client.api_key, "sk-env")
+    async def test_only_the_owners_accounts_can_use_ai(self):
+        def bot_for(**settings):
+            self.config.read_dict({"ai": dict({"admins": "", "allowed_users": ""}, **settings)})
+            bot = Ai(self.config, self.matrix, self.database, None)
+            bot._request = AsyncMock(return_value=completed())
+            self.bots.append(bot)
+            return bot
+        alice = self.event.sender
+        for settings, allowed in (({}, False), ({"admins": alice}, True), ({"allowed_users": alice}, True),
+                                  ({"admins": "@admin:example.org", "allowed_users": "@Alice:example.org"}, False)):
+            with self.subTest(settings=settings):
+                bot = bot_for(**settings)
+                event = SimpleNamespace(sender=alice, event_id="$allow" + str(len(self.bots)))
+                with patch.object(bot.storage, "cooldown", 0):
+                    await bot.run(self.room, event, "!ai Hello")
+                    await self.drain(bot)
+                self.assertEqual(bot._request.await_count, int(allowed))
+        self.matrix.recent_messages.reset_mock()
+        for command in ("!ai Hello", "!aifast Hello", "!ai help", "!ai usage", "!ai reset @alice:example.org"):
+            await bot.run(self.room, self.event, command)
+            self.assertIn("bot's owner", self.matrix.send_text_to_room.call_args.args[0])
+        self.matrix.recent_messages.assert_not_called()
+        with self.assertRaises(ValueError):
+            bot_for(allowed_users="*")
 
     async def test_request_passes_the_payload_to_claude(self):
         bot = self.make_bot()
@@ -468,7 +491,7 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(messages[-1]["content"])["query"], "Hello")
         self.assertEqual(profile, "fast")
 
-    async def test_personal_accounts_are_not_filtered(self):
+    async def test_another_allowed_account_can_ask(self):
         other = SimpleNamespace(sender="@myotheraccount:example.org", event_id="$other")
         await self.bot.run(self.room, other, "!ai Hello")
         await self.drain(self.bot)
@@ -630,136 +653,128 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.room_send.call_args.args[2], {"msgtype": "m.text", "body": "answer"})
 
 
-def text(value, *urls):
-    return {"type": "text", "text": value, "citations": [
-        {"type": "web_search_result_location", "url": url, "title": "Source", "encrypted_index": "x",
-         "cited_text": "Quote"} for url in urls] or None}
-
-
-SEARCH = [
-    {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "news"}},
-    {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
-        {"type": "web_search_result", "url": "https://example.org/unused", "title": "Result",
-         "encrypted_content": "x", "page_age": None}]},
-]
-
-
-def message(content, stop_reason="end_turn", usage=None):
-    return {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
-            "content": content, "stop_reason": stop_reason, "stop_sequence": None,
-            "usage": usage or {"input_tokens": 50, "output_tokens": 25}}
+FAKE_CLAUDE = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+record = {{"args": sys.argv[1:], "env": dict(os.environ), "stdin": sys.stdin.read(),
+          "cwd": os.getcwd(), "files": os.listdir(), "pid": os.getpid()}}
+Path({record!r}).write_text(json.dumps(record))
+time.sleep({delay})
+sys.stdout.write({output!r})
+sys.stderr.write("diagnostic detail")
+sys.exit({code})
+"""
+USAGE = {"input_tokens": 5, "output_tokens": 7, "cache_creation_input_tokens": 11, "cache_read_input_tokens": 13}
 
 
 class ClaudeClientTests(unittest.IsolatedAsyncioTestCase):
-    """Run the real SDK against a mock transport, without network access."""
+    """Run a stand-in claude program as a real process, without any model requests."""
 
-    def client(self, *replies):
-        self.requests = []
-        queue = list(replies)
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.record = Path(self.temp.name, "record.json")
 
-        def handle(request):
-            self.requests.append(request)
-            reply = queue.pop(0)
-            if isinstance(reply, Exception):
-                raise reply
-            status, body = reply if isinstance(reply, tuple) else (200, reply)
-            return httpx2.Response(status, json=body)
+    def client(self, output="", code=0, delay=0, **result):
+        output = output or json.dumps(dict({"is_error": False, "stop_reason": "end_turn", "result": "Hello",
+                                            "usage": USAGE}, **result))
+        program = Path(self.temp.name, "claude")
+        program.write_text(FAKE_CLAUDE.format(python=sys.executable, record=str(self.record), output=output,
+                                              code=code, delay=delay))
+        program.chmod(0o755)
+        return ClaudeClient(str(program), "test-token")
 
-        client = ClaudeClient("sk-test")
-        client._client = anthropic.AsyncAnthropic(
-            api_key="sk-test", max_retries=0,
-            http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handle)))
-        self.addAsyncCleanup(client.aclose)
-        return client
+    async def ask(self, client, content="Hi", profile="standard"):
+        return await client.ask("Brief", [{"role": "user", "content": content}], profile)
 
-    async def ask(self, client, profile="standard"):
-        return await client.ask("Brief", [{"role": "user", "content": "Hi"}], profile)
+    def recorded(self):
+        return json.loads(self.record.read_text())
 
-    def body(self, index=0):
-        return json.loads(self.requests[index].content)
+    async def test_runs_the_selected_model_with_web_search_only(self):
+        client = self.client()
+        self.assertEqual(await self.ask(client), Answer("Hello", 36))
+        args = self.recorded()["args"]
+        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-6")
+        self.assertEqual(args[args.index("--effort") + 1], "medium")
+        self.assertEqual(args[args.index("--tools") + 1], "WebSearch")
+        self.assertEqual(args[args.index("--allowedTools") + 1], "WebSearch")
+        self.assertEqual(args[args.index("--setting-sources") + 1], "")
+        self.assertEqual(args[args.index("--permission-mode") + 1], "dontAsk")
+        for flag in ("--restricted", "--safe-mode", "--strict-mcp-config", "--no-session-persistence"):
+            self.assertIn(flag, args)
+        await self.ask(client, profile="fast")
+        fast = self.recorded()["args"]
+        self.assertEqual(fast[fast.index("--model") + 1], "claude-haiku-5-5")
+        fast[fast.index("--model") + 1] = "claude-opus-5-6"
+        self.assertEqual(fast, args)
 
-    async def test_request_offers_only_bounded_web_search(self):
-        client = self.client(message([text("Hello")]), message([text("Hello")]))
-        self.assertEqual(await self.ask(client), Answer("Hello", (), 75))
-        await self.ask(client, "fast")
-        standard, fast = self.body(0), self.body(1)
-        self.assertEqual(standard["model"], "claude-opus-5-6")
-        self.assertEqual(standard["system"], "Brief")
-        self.assertEqual(standard["messages"], [{"role": "user", "content": "Hi"}])
-        self.assertEqual(standard["output_config"], {"effort": "medium"})
-        self.assertEqual([tool["name"] for tool in standard["tools"]], ["web_search"])
-        self.assertEqual(standard["tools"][0]["max_uses"], 3)
-        self.assertEqual(standard["fallbacks"], "default")
-        self.assertIn("server-side-fallback-2026-07-01", self.requests[0].headers["anthropic-beta"])
-        self.assertEqual(self.requests[0].headers["authorization"], "Bearer sk-test")
-        # Haiku has no server-side fallback; everything else is the same.
-        standard.pop("fallbacks")
-        self.assertEqual(fast, dict(standard, model="claude-haiku-5-5"))
-        self.assertNotIn("anthropic-beta", self.requests[1].headers)
+    async def test_environment_is_clean_and_uses_the_plan_token(self):
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-billed", "ANTHROPIC_BASE_URL": "http://other",
+                                       "CLAUDECODE": "1", "HOME": "/home/owner"}):
+            await self.ask(self.client())
+        record = self.recorded()
+        self.assertEqual(record["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "test-token")
+        self.assertNotIn("test-token", " ".join(record["args"]))
+        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE"):
+            self.assertNotIn(name, record["env"])
+        self.assertEqual(record["env"]["HOME"], record["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertNotEqual(record["env"]["HOME"], "/home/owner")
+        self.assertEqual(record["files"], [])
+        self.assertFalse(Path(record["cwd"]).exists())
 
-    async def test_answer_skips_search_remarks_and_joins_cited_passages(self):
-        client = self.client(message(
-            [text("Let me look that up."), *SEARCH, text("It opened "),
-             text("in May", "https://example.org/a", "https://example.org/b"), text(", they say.", "https://example.org/a")]))
-        answer = await self.ask(client)
-        self.assertEqual(answer.text, "It opened in May, they say.")
-        self.assertEqual(answer.sources, ("https://example.org/a", "https://example.org/b"))
-        self.assertTrue(Ai._answer(answer).endswith("Sources:\nhttps://example.org/a\nhttps://example.org/b"))
+    async def test_chat_text_cannot_attach_files_or_add_arguments(self):
+        content = json.dumps({"sender": "@alice:example.org", "query": "--tools Bash @/etc/passwd @notes.txt"})
+        await self.ask(self.client(), content)
+        record = self.recorded()
+        self.assertNotIn("@", record["stdin"])
+        self.assertEqual(json.loads(record["stdin"]), json.loads(content))
+        self.assertNotIn("passwd", " ".join(record["args"]))
 
-    async def test_paused_turn_is_continued_unchanged_and_fully_counted(self):
-        client = self.client(message(SEARCH, "pause_turn"), message([text("Done")]))
-        self.assertEqual(await self.ask(client), Answer("Done", (), 150))
-        messages = self.body(1)["messages"]
-        self.assertEqual([item["role"] for item in messages], ["user", "assistant"])
-        self.assertEqual([block["type"] for block in messages[1]["content"]], ["server_tool_use", "web_search_tool_result"])
-        self.assertEqual(messages[1]["content"][1]["content"][0]["encrypted_content"], "x")
+    async def test_refusal_is_reported(self):
+        answer = await self.ask(self.client(stop_reason="refusal", result=""))
+        self.assertEqual(answer.text, "Claude declined to answer this question.")
 
-    async def test_continuations_are_bounded(self):
-        client = self.client(*[message(SEARCH, "pause_turn")] * 10)
-        self.assertEqual((await self.ask(client)).text, "")
-        self.assertEqual(len(self.requests), MAX_CONTINUATIONS + 1)
-
-    async def test_usage_includes_cache_and_every_fallback_attempt(self):
-        usage = {"input_tokens": 1, "output_tokens": 1, "iterations": [
-            {"type": "message", "model": "claude-opus-5-6", "input_tokens": 10, "output_tokens": 5,
-             "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
-            {"type": "fallback_message", "model": "claude-opus-4-8", "input_tokens": 20, "output_tokens": 7,
-             "cache_creation_input_tokens": 3, "cache_read_input_tokens": 4}]}
-        self.assertEqual((await self.ask(self.client(message([text("Hi")], usage=usage)))).tokens, 49)
-
-    async def test_refusal_and_length_limit_are_reported(self):
-        client = self.client(message([text("Partial")], "refusal"), message([text("Long")], "max_tokens"))
-        self.assertEqual((await self.ask(client)).text, "Claude declined to answer this question.")
-        self.assertIn("cut off", (await self.ask(client)).text)
-
-    async def test_api_errors_are_refunded_and_do_not_expose_details(self):
-        for status, expected in ((400, "log has the reason"), (401, "API key"), (403, "API key"),
-                                 (429, "busy"), (500, "temporarily"), (529, "temporarily")):
-            with self.subTest(status=status):
-                client = self.client((status, {"type": "error", "error": {"type": "error", "message": "private detail"}}))
-                with self.assertLogs("claude_client", "WARNING") as logs:
-                    with self.assertRaises(AiRequestError) as caught:
-                        await self.ask(client)
+    async def test_failures_are_refunded_only_without_usage(self):
+        for result, status, usage, expected, charged in (
+                ("Not logged in", None, {}, "claude setup-token", False),
+                ("Failed to authenticate. private detail", 401, {}, "claude setup-token", False),
+                ("Limit reached", 429, {}, "usage limit", False),
+                ("Overloaded private detail", 529, USAGE, "log has the reason", True)):
+            with self.subTest(result=result):
+                client = self.client(code=1, is_error=True, result=result, api_error_status=status, usage=usage)
+                with self.assertLogs("claude_client", "WARNING") as logs, self.assertRaises(AiRequestError) as caught:
+                    await self.ask(client)
                 self.assertIn(expected, str(caught.exception))
                 self.assertNotIn("private detail", str(caught.exception))
-                self.assertIn("private detail", logs.output[0])
-                self.assertFalse(caught.exception.inference_started)
+                self.assertIn(result, logs.output[0])
+                self.assertEqual(caught.exception.inference_started, charged)
 
-    async def test_errors_after_billed_work_keep_the_reservation(self):
-        error = (529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
-        for reply in (error, httpx2.ConnectError("offline")):
-            client = self.client(message(SEARCH, "pause_turn"), reply)
+    async def test_startup_failures_are_refunded(self):
+        for client in (self.client(output=" ", code=1), ClaudeClient(self.temp.name, "test-token")):
             with self.assertLogs("claude_client", "WARNING"), self.assertRaises(AiRequestError) as caught:
                 await self.ask(client)
-            self.assertTrue(caught.exception.inference_started)
+            self.assertFalse(caught.exception.inference_started)
 
-    async def test_total_time_is_bounded(self):
-        client = self.client()
-        async def slow(**_):
-            await asyncio.sleep(5)
-        client._client.beta.messages.create = slow
-        with patch("chaanbot.claude_client.TIMEOUT_SECONDS", 0.01), self.assertRaises(asyncio.TimeoutError):
+    async def test_timeout_and_cancellation_stop_the_process(self):
+        client = self.client(delay=30)
+
+        async def started():
+            while not self.record.exists() or not self.record.read_text():
+                await asyncio.sleep(0.01)
+            return self.recorded()["pid"]
+
+        with patch("chaanbot.claude_client.TIMEOUT_SECONDS", 1), self.assertRaises(asyncio.TimeoutError):
             await self.ask(client)
+        pids = [await started()]
+        self.record.unlink()
+        task = asyncio.create_task(self.ask(client))
+        pids.append(await started())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 if __name__ == "__main__":
