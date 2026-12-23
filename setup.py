@@ -38,10 +38,9 @@ setuptools.setup(
     url="https://github.com/RichardNysater/chaanbot",
     packages=setuptools.find_packages(exclude=["chaanbot.modules.private"]),
     install_requires=[
-        "aiohttp>=3.14.5,<4", "appdirs>=1.4.4,<2", "beautifulsoup4>=4.15.0,<5",
+        "aiohttp>=3.14.5,<4", "anthropic>=2.25.0,<3", "appdirs>=1.4.4,<2", "beautifulsoup4>=4.15.0,<5",
         "matrix-nio>=0.26.0,<0.27", "requests>=2.34.2,<3",
     ],
-    extras_require={"ai": ["aiohttp>=3.14.5,<4"]},
     package_data={'chaanbot': ['chaanbot.cfg.sample']},
     classifiers=[
         "Development Status :: 4 - Beta",
