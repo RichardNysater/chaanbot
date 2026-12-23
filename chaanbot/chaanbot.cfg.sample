@@ -64,12 +64,9 @@ listen_rooms = #example:example.com, #test:example.com, !uYiOKapkBcMKMbUlxu:exam
 #prefix_message =
 
 [ai]
-# Optional. Uses your own Claude plan through Claude Code. Read docs/ai.md before enabling.
+# Optional. Uses your own logged-in Claude Code through a local service. Read docs/ai.md before enabling.
 enabled = false
-# Create a token with: claude setup-token
-#claude_token =
-# Full path of the claude program, if it is not on the bot's PATH.
-#claude_path = /opt/claude-code/claude
+#bridge_socket = /run/chaanbot-ai/bridge.sock
 # Your own Matrix accounts. Admins are always included; nobody else can use AI commands.
 #allowed_users = @me:example.org, @my-other-account:example.org
 # Allow every account on these Matrix servers. Only for servers where all accounts are yours.

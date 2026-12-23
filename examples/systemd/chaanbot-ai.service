@@ -1,0 +1,33 @@
+# Replace every YOUR_USER with the Linux user who is logged in to Claude Code.
+[Unit]
+Description=Answers chaanbot's AI questions with a logged-in Claude Code
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=YOUR_USER
+SupplementaryGroups=chaanbot
+ExecStart=/usr/bin/python3 -I /opt/chaanbot-ai/claude_bridge.py
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=chaanbot-ai
+RuntimeDirectoryMode=0711
+UMask=0077
+# Hide home directories, except the login and the claude program.
+ProtectHome=tmpfs
+BindPaths=/home/YOUR_USER/.claude
+BindReadOnlyPaths=/home/YOUR_USER/.local/bin /home/YOUR_USER/.local/share/claude
+InaccessiblePaths=-/home/YOUR_USER/.claude/projects -/home/YOUR_USER/.claude/history.jsonl
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

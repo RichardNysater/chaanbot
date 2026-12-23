@@ -1,9 +1,9 @@
 # Optional AI command
 
 `!ai <query>` uses Claude Opus 5.6 (`claude-opus-5-6`); `!aifast <query>` uses the
-faster, lighter Claude Haiku 5.5 (`claude-haiku-5-5`). Both use medium effort. The bot
-runs Claude Code (`claude -p`) with a token for your own Claude plan, so questions count
-towards the plan's normal usage limits. This module is disabled by default.
+faster, lighter Claude Haiku 5.5 (`claude-haiku-5-5`). Both use medium effort. A small local
+service runs Claude Code (`claude -p`) with your existing login, so questions count towards
+your Claude plan's normal usage limits. This module is disabled by default.
 
 This is for personal use. Only the Matrix accounts in `[ai] admins` and
 `[ai] allowed_users`, and all accounts on the Matrix servers in `[ai] allowed_servers`,
@@ -82,7 +82,7 @@ across all rooms and both models. It does not change other users or the bot's
 global budget. Active/queued requests must finish before their user's limits can be
 reset. Reset commands perform
 no model inference or context retrieval and are available even when the admin
-has exhausted their own limits or no Claude token is configured.
+has exhausted their own limits or the local service is stopped.
 
 Requests retain their event IDs, usage, and delivery information. Personal
 waivers are stored separately from actual/global charges. Successful resets
@@ -110,30 +110,40 @@ No room IDs or private deployment configuration belong in the repository.
 
 ## Setup
 
-Needs Linux or macOS, Claude Code 2.1.357 or later, and a paid Claude plan.
+Needs Linux with systemd, a paid Claude plan, and Claude Code 2.1.357 or later, logged in
+as your own Linux user and installed at `~/.local/bin/claude`.
 
-1. Install Claude Code where the bot's user can run it, for example a root-owned copy
-   of the `claude` program at `/opt/claude-code/claude`.
-2. In your own terminal, run `claude setup-token` and approve it in the browser. The
-   token lasts one year. It is separate from your normal login.
-3. Add it to the bot's private configuration, readable only by the bot's user:
+1. Install the local service. Replace `YOUR_USER` in the unit file before starting it:
+
+   ```sh
+   sudo install -D -m 644 chaanbot/claude_bridge.py /opt/chaanbot-ai/claude_bridge.py
+   sudo install -m 644 examples/systemd/chaanbot-ai.service /etc/systemd/system/chaanbot-ai.service
+   sudoedit /etc/systemd/system/chaanbot-ai.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now chaanbot-ai
+   ```
+
+2. Enable the module in the bot's private configuration:
 
    ```ini
    [ai]
    enabled = true
    admins = @me:example.org
-   claude_token = YOUR_TOKEN
-   claude_path = /opt/claude-code/claude
    ```
 
    Add any other accounts of yours to `allowed_users`. If every account on your Matrix
    server is yours and strangers can't register there, use `allowed_servers = example.org`.
-4. If `[modules] enabled` is an explicit allowlist, add `ai`. Restart the bot.
+3. If `[modules] enabled` is an explicit allowlist, add `ai`. Restart the bot.
 
-The installed program does not update itself. Replace it now and then, since old
-versions can stop working. When the token expires, the bot says so in the chat.
+When your Claude Code login expires, the bot says so in the chat. Run `claude` on the server
+and use `/login`; nothing needs restarting. The service follows Claude Code's own updates.
 
 ## Security boundaries
+
+The service runs as your user, because only you can read your login. The bot runs as
+another user and never sees the login; it can only send a question over a Unix socket
+that is limited to its group. The service's copy in `/opt` is owned by root, so the bot
+can't change what runs as you. Update that copy when upgrading.
 
 Each question starts a new Claude process with web search as its only tool. It has no
 shell or file tools and loads no settings, hooks, plugins, MCP servers or earlier
@@ -141,21 +151,17 @@ sessions. It runs in a new empty folder, which is deleted afterwards, and gets a
 environment, so an `ANTHROPIC_API_KEY` on the host is never used or billed. Every `@`
 in chat text is escaped, because Claude Code attaches files that are mentioned as `@path`.
 
-The process runs as the bot's user. Replies are text, never commands. Treat model output
-and web results as untrusted.
+The unit file hides home directories except `~/.claude`, which is needed to use and renew
+the login, and the `claude` program. Your saved conversations in `~/.claude/projects` are
+hidden too. Replies are text, never commands. Treat model output and web results as untrusted.
 
 ## Upgrading from the Codex bridge
 
-Earlier versions used a local `chaanbot-ai` service with a ChatGPT login. It is no longer
-used, and `bridge_socket` is ignored. After the new version works, turn the service off:
-
-```sh
-sudo systemctl disable --now chaanbot-ai
-```
-
-`/opt/chaanbot-ai` and `/etc/systemd/system/chaanbot-ai.service` can then be removed.
-Usage records, limits, admins and context rooms carry over. Accounts that are not
-covered by `admins`, `allowed_users` or `allowed_servers` can no longer use AI commands.
+Earlier versions used a service of the same name with a ChatGPT login. Follow the setup
+steps to replace it, then restart `chaanbot-ai` and the bot. The other files in
+`/opt/chaanbot-ai` belong to the Codex version and can be removed. Usage records, limits,
+admins and context rooms carry over. Accounts that are not covered by `admins`,
+`allowed_users` or `allowed_servers` can no longer use AI commands.
 
 ## Usage and delivery limits
 
@@ -202,7 +208,7 @@ IDs remain for deduplication. Unknown usage after interruption retains the reser
 Queued jobs cancelled before execution are refunded. Old/in-flight guards expire
 180 seconds after a process crash.
 
-Failures before any usage (bad token, plan limit, startup errors) are refunded. A timeout
+Failures before any usage (logged out, plan limit, startup errors) are refunded. A timeout
 after 120 seconds keeps the reservation, since the usage is unknown.
 
 Token budgets count the answering model's input and output, for both commands equally.
@@ -214,12 +220,12 @@ your other Claude use; see Settings > Usage on claude.ai.
 
 ```sh
 python -m unittest discover -v
-sudo journalctl -u chaanbot -n 30 --no-pager
+sudo journalctl -u chaanbot -u chaanbot-ai -n 30 --no-pager
 ```
 
 The tests use temporary databases and a stand-in `claude` program, not real credentials
 or model requests. Never commit credentials, logs or databases.
 
 References: [`claude -p`](https://code.claude.com/docs/en/headless),
-[authentication and tokens](https://code.claude.com/docs/en/authentication),
+[authentication](https://code.claude.com/docs/en/authentication),
 [using it with a Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).

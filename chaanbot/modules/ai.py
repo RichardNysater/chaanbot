@@ -99,8 +99,7 @@ class Ai:
         if any(not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", server) for server in self.allowed_servers):
             raise ValueError("[ai] allowed_servers must contain exact Matrix server names")
         self.database = database
-        self.claude = ClaudeClient(config.get("ai", "claude_path", fallback="claude", raw=True).strip(),
-                                   config.get("ai", "claude_token", fallback="", raw=True).strip())
+        self.claude = ClaudeClient(config.get("ai", "bridge_socket", fallback="/run/chaanbot-ai/bridge.sock", raw=True))
         cooldown = self._setting(config, "cooldown_seconds", 30)
         daily_requests = self._setting(config, "daily_requests", 20)
         daily_tokens = self._setting(config, "daily_tokens", 100000)
@@ -180,9 +179,8 @@ class Ai:
         if query.lower() == "usage":
             await self._send(room, self._usage(event.sender))
             return True
-        problem = self.claude.problem()
-        if problem:
-            await self._send(room, "AI is unavailable: {}.".format(problem))
+        if not self.claude.available():
+            await self._send(room, "AI is unavailable: the local Claude service is not running.")
             return True
         if len(query.encode("utf-8")) > self.max_query_bytes:
             await self._send(room, "AI query is too long (maximum {} UTF-8 bytes).".format(

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from chaanbot import claude_bridge
 from chaanbot.claude_client import AiRequestError, Answer, ClaudeClient
 from chaanbot.database import Database
 from chaanbot.module_loader import ModuleLoader
@@ -30,7 +31,7 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.database = Database(self.temp.name + "/test.db")
         self.config = configparser.ConfigParser()
-        self.config.read_dict({"ai": {"enabled": "true", "claude_token": "test-token", "claude_path": "/bin/true",
+        self.config.read_dict({"ai": {"enabled": "true", "bridge_socket": self.temp.name + "/bridge.sock",
                                       "context_rooms": "!room:example.org"}})
         self.matrix = SimpleNamespace(send_text_to_room=AsyncMock(), recent_messages=AsyncMock(return_value=[]),
                                       resolve_user_id=Matrix.resolve_user_id)
@@ -44,6 +45,7 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         bot = Ai(self.config, self.matrix, self.database, None)
         bot.allowed_users = MagicMock()
         bot.allowed_users.__contains__.return_value = True
+        bot.claude.available = MagicMock(return_value=True)
         self.bots.append(bot)
         return bot
 
@@ -444,22 +446,19 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         loader = ModuleLoader(self.config, self.database, None)
         self.assertIsInstance(loader._load_module(self.config, self.matrix, "ai"), Ai)
 
-    async def test_missing_token_or_program_reports_unavailable_without_charging(self):
-        for key, value, expected in (("claude_token", "", "no Claude token"),
-                                     ("claude_path", "/missing/claude", "program was not found")):
-            self.config.set("ai", key, value)
-            bot = self.make_bot()
-            bot._request = AsyncMock()
-            await bot.run(self.room, self.event, "!ai Test")
-            bot._request.assert_not_called()
-            self.assertIn(expected, self.matrix.send_text_to_room.call_args.args[0])
-            self.assertEqual(bot.storage.usage(self.event.sender), (0, 0))
-            self.config.read_dict({"ai": {"claude_token": "test-token", "claude_path": "/bin/true"}})
+    async def test_missing_service_reports_unavailable_without_charging(self):
+        bot = Ai(self.config, self.matrix, self.database, None)
+        bot.allowed_users = {self.event.sender}
+        self.bots.append(bot)
+        await bot.run(self.room, self.event, "!ai Test")
+        self.assertIn("service is not running", self.matrix.send_text_to_room.call_args.args[0])
+        self.assertEqual(bot.storage.usage(self.event.sender), (0, 0))
 
     async def test_only_the_owners_accounts_can_use_ai(self):
         def bot_for(**settings):
             self.config.read_dict({"ai": dict({"admins": "", "allowed_users": "", "allowed_servers": ""}, **settings)})
             bot = Ai(self.config, self.matrix, self.database, None)
+            bot.claude.available = MagicMock(return_value=True)
             bot._request = AsyncMock(return_value=completed())
             self.bots.append(bot)
             return bot
@@ -672,22 +671,35 @@ sys.exit({code})
 USAGE = {"input_tokens": 5, "output_tokens": 7, "cache_creation_input_tokens": 11, "cache_read_input_tokens": 13}
 
 
-class ClaudeClientTests(unittest.IsolatedAsyncioTestCase):
-    """Run a stand-in claude program as a real process, without any model requests."""
+class ClaudeServiceTests(unittest.IsolatedAsyncioTestCase):
+    """Client, socket, service and a stand-in claude program, without any model requests."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.record = Path(self.temp.name, "record.json")
 
-    def client(self, output="", code=0, delay=0, **result):
+    async def client(self, output="", code=0, delay=0, **result):
         output = output or json.dumps(dict({"is_error": False, "stop_reason": "end_turn", "result": "Hello",
                                             "usage": USAGE}, **result))
         program = Path(self.temp.name, "claude")
         program.write_text(FAKE_CLAUDE.format(python=sys.executable, record=str(self.record), output=output,
                                               code=code, delay=delay))
         program.chmod(0o755)
-        return ClaudeClient(str(program), "test-token")
+        return await self.connect(str(program))
+
+    async def connect(self, program):
+        socket = Path(self.temp.name, "bridge.sock")
+        socket.unlink(missing_ok=True)
+        server = asyncio.create_task(claude_bridge.serve(socket, os.getgid(), program))
+        self.addAsyncCleanup(self.stop, server)
+        while not socket.is_socket() or socket.stat().st_mode & 0o777 != 0o660:
+            await asyncio.sleep(0)
+        return ClaudeClient(str(socket))
+
+    async def stop(self, server):
+        server.cancel()
+        await asyncio.gather(server, return_exceptions=True)
 
     async def ask(self, client, content="Hi", profile="standard"):
         return await client.ask("Brief", [{"role": "user", "content": content}], profile)
@@ -696,7 +708,7 @@ class ClaudeClientTests(unittest.IsolatedAsyncioTestCase):
         return json.loads(self.record.read_text())
 
     async def test_runs_the_selected_model_with_web_search_only(self):
-        client = self.client()
+        client = await self.client()
         self.assertEqual(await self.ask(client), Answer("Hello", 36))
         args = self.recorded()["args"]
         self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-6")
@@ -713,41 +725,38 @@ class ClaudeClientTests(unittest.IsolatedAsyncioTestCase):
         fast[fast.index("--model") + 1] = "claude-opus-5-6"
         self.assertEqual(fast, args)
 
-    async def test_environment_is_clean_and_uses_the_plan_token(self):
+    async def test_environment_is_clean_and_keeps_the_login(self):
         with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-billed", "ANTHROPIC_BASE_URL": "http://other",
                                        "CLAUDECODE": "1", "HOME": "/home/owner"}):
-            await self.ask(self.client())
+            await self.ask(await self.client())
         record = self.recorded()
-        self.assertEqual(record["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "test-token")
-        self.assertNotIn("test-token", " ".join(record["args"]))
         for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE"):
             self.assertNotIn(name, record["env"])
-        self.assertEqual(record["env"]["HOME"], record["env"]["CLAUDE_CONFIG_DIR"])
-        self.assertNotEqual(record["env"]["HOME"], "/home/owner")
+        self.assertEqual(record["env"]["HOME"], "/home/owner")
         self.assertEqual(record["files"], [])
         self.assertFalse(Path(record["cwd"]).exists())
 
     async def test_chat_text_cannot_attach_files_or_add_arguments(self):
         content = json.dumps({"sender": "@alice:example.org", "query": "--tools Bash @/etc/passwd @notes.txt"})
-        await self.ask(self.client(), content)
+        await self.ask(await self.client(), content)
         record = self.recorded()
         self.assertNotIn("@", record["stdin"])
         self.assertEqual(json.loads(record["stdin"]), json.loads(content))
         self.assertNotIn("passwd", " ".join(record["args"]))
 
     async def test_refusal_is_reported(self):
-        answer = await self.ask(self.client(stop_reason="refusal", result=""))
+        answer = await self.ask(await self.client(stop_reason="refusal", result=""))
         self.assertEqual(answer.text, "Claude declined to answer this question.")
 
     async def test_failures_are_refunded_only_without_usage(self):
         for result, status, usage, expected, charged in (
-                ("Not logged in", None, {}, "claude setup-token", False),
-                ("Failed to authenticate. private detail", 401, {}, "claude setup-token", False),
+                ("Not logged in · Please run /login", None, {}, "/login", False),
+                ("Failed to authenticate. private detail", 401, {}, "/login", False),
                 ("Limit reached", 429, {}, "usage limit", False),
                 ("Overloaded private detail", 529, USAGE, "log has the reason", True)):
             with self.subTest(result=result):
-                client = self.client(code=1, is_error=True, result=result, api_error_status=status, usage=usage)
-                with self.assertLogs("claude_client", "WARNING") as logs, self.assertRaises(AiRequestError) as caught:
+                client = await self.client(code=1, is_error=True, result=result, api_error_status=status, usage=usage)
+                with self.assertLogs("claude_bridge", "WARNING") as logs, self.assertRaises(AiRequestError) as caught:
                     await self.ask(client)
                 self.assertIn(expected, str(caught.exception))
                 self.assertNotIn("private detail", str(caught.exception))
@@ -755,31 +764,47 @@ class ClaudeClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(caught.exception.inference_started, charged)
 
     async def test_startup_failures_are_refunded(self):
-        for client in (self.client(output=" ", code=1), ClaudeClient(self.temp.name, "test-token")):
-            with self.assertLogs("claude_client", "WARNING"), self.assertRaises(AiRequestError) as caught:
+        for client in (await self.client(output=" ", code=1), await self.connect(self.temp.name)):
+            with self.assertLogs("claude_bridge", "WARNING"), self.assertRaises(AiRequestError) as caught:
                 await self.ask(client)
             self.assertFalse(caught.exception.inference_started)
+        with self.assertRaises(AiRequestError) as caught:
+            await self.ask(ClaudeClient(self.temp.name + "/missing.sock"))
+        self.assertFalse(caught.exception.inference_started)
 
-    async def test_timeout_and_cancellation_stop_the_process(self):
-        client = self.client(delay=30)
+    async def test_service_rejects_anything_but_a_question(self):
+        valid = {"instructions": "Brief", "prompt": "Hi", "profile": "standard"}
+        for request in (None, [], {}, dict(valid, command="sh"), dict(valid, profile="claude-opus-5-6"),
+                        dict(valid, prompt=["Hi"])):
+            with self.subTest(request=request), self.assertRaises(claude_bridge.BridgeError) as caught:
+                await claude_bridge.answer(request, "/missing")
+            self.assertFalse(caught.exception.inference_started)
 
-        async def started():
-            while not self.record.exists() or not self.record.read_text():
+    async def started(self):
+        while not self.record.exists() or not self.record.read_text():
+            await asyncio.sleep(0.01)
+        return self.recorded()["pid"]
+
+    async def assert_stops(self, pid):
+        async with asyncio.timeout(5):
+            while Path("/proc", str(pid)).exists():
                 await asyncio.sleep(0.01)
-            return self.recorded()["pid"]
 
-        with patch("chaanbot.claude_client.TIMEOUT_SECONDS", 1), self.assertRaises(asyncio.TimeoutError):
+    async def test_timeout_stops_claude_and_keeps_the_reservation(self):
+        client = await self.client(delay=30)
+        with patch("chaanbot.claude_bridge.TIMEOUT_SECONDS", 1), self.assertRaises(AiRequestError) as caught:
             await self.ask(client)
-        pids = [await started()]
-        self.record.unlink()
-        task = asyncio.create_task(self.ask(client))
-        pids.append(await started())
+        self.assertIn("too long", str(caught.exception))
+        self.assertTrue(caught.exception.inference_started)
+        await self.assert_stops(await self.started())
+
+    async def test_cancelled_request_stops_claude(self):
+        task = asyncio.create_task(self.ask(await self.client(delay=30)))
+        pid = await self.started()
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        for pid in pids:
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+        await self.assert_stops(pid)
 
 
 if __name__ == "__main__":
